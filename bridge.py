@@ -17,7 +17,7 @@ from aiogram.client.telegram import TelegramAPIServer
 from aiogram.types import Message
 from playwright.async_api import async_playwright, TimeoutError as PWTimeout
 
-VERSION = "2026.11.26-3"
+VERSION = "2026.12.01-1"
 IDLE_SEC = int(os.getenv("BROWSER_IDLE_SEC", "120"))   # браузер закрывается после простоя
 JS_HEAP_MB = int(os.getenv("JS_HEAP_MB", "256"))
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -230,7 +230,17 @@ class Express:
         if not await entry.count():
             raise RuntimeError(f"чат «{EX_CHAT}» не найден в списке чатов")
         await entry.first.click()
-        await p.wait_for_selector(S_INPUT, timeout=15000)
+        # не wait_for_selector: на медленной странице он может не дождаться уже видимого поля
+        box = p.locator(S_INPUT).first
+        for _ in range(3):
+            try:
+                await box.wait_for(state="visible", timeout=20000)
+                return
+            except PWTimeout:
+                if await box.count() and await box.is_visible():
+                    return
+                await self.dismiss_popups()
+        raise RuntimeError("поле ввода чата eXpress не появилось за 60 с")
 
     async def _type(self, text: str):
         p = self.page
@@ -981,6 +991,7 @@ async def deliver_delete(item):
 
 
 async def outbox_worker():
+    errors = 0
     while True:
         if not outbox:
             _wake.clear()
@@ -989,10 +1000,24 @@ async def outbox_worker():
         item = outbox[0]
         try:
             await {"send": deliver_send, "edit": deliver_edit, "delete": deliver_delete}[item["kind"]](item)
+            errors = 0
         except Exception as e:
-            ev(f"очередь: {e}", logging.ERROR)
-            await asyncio.sleep(10)
-            continue                    # элемент остаётся в очереди
+            errors += 1
+            ev(f"очередь (ошибка №{errors}): {str(e).splitlines()[0]}", logging.ERROR)
+            if time.time() - item.get("t", time.time()) > DELIVERY_TIMEOUT:
+                # не держим очередь бесконечно: помечаем и идём дальше
+                _done(item, False, f"{item['kind']} сообщения {item.get('tg')}: ошибка браузера eXpress "
+                                   f"дольше {DELIVERY_TIMEOUT // 60} мин")
+            else:
+                if errors >= 3:
+                    # закрываем браузер, чтобы не съедать CPU, и начинаем с чистой страницы
+                    try:
+                        async with ex.lock:
+                            await ex.sleep(" после повторяющихся ошибок")
+                    except Exception:
+                        pass
+                await asyncio.sleep(min(300, 10 * 2 ** min(errors - 1, 5)))
+                continue                # элемент остаётся в очереди
         if outbox and outbox[0] is item:
             outbox.pop(0)
         save_outbox()
