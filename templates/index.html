@@ -268,8 +268,8 @@
             <div class="info-box" id="br-info"><p>Загрузка…</p></div>
             <div class="info-box" id="br-login" style="display:none"></div>
             <button type="button" class="btn-test" id="br-reload" onclick="bridgeReload()">🔄 Открыть eXpress и проверить вход</button>
-            <p style="margin:15px 0 5px;font-weight:600">Экран eXpress (обновляется каждые 10 с, нажмите для увеличения)</p>
-            <p id="br-shot-note" style="display:none;color:var(--text-muted)">Браузер закрыт для экономии ресурсов. Он запустится сам, когда придёт сообщение из Telegram, или по кнопке выше.</p>
+            <p style="margin:15px 0 5px;font-weight:600">Экран eXpress (показывается, пока нужен вход по QR-коду)</p>
+            <p id="br-shot-note" style="display:none;color:var(--text-muted)">Вход в eXpress выполнен. Экран не обновляется, чтобы не нагружать CPU: браузер запускается только на время отправки и закрывается через 20 с после неё.</p>
             <div style="overflow:auto">
             <img id="br-shot" alt="экран eXpress" title="Нажмите, чтобы увеличить" onclick="this.style.maxWidth=this.style.maxWidth==='none'?'100%':'none'" style="cursor:zoom-in;max-width:100%;border:1px solid #ddd;border-radius:12px;background:#fafafa;min-height:80px">
             </div>
@@ -566,8 +566,8 @@
             }
             const shot = document.getElementById('br-shot');
             const note = document.getElementById('br-shot-note');
-            const asleep = typeof d !== 'undefined' && d.logged_in && String(d.browser).startsWith('спит');
-            if (asleep) {                     // вход есть, браузер спит — не будим ради картинки
+            const asleep = typeof d !== 'undefined' && d.logged_in;
+            if (asleep) {                     // вход есть — экран не нужен, не грузим браузер скриншотами
                 shot.style.display = 'none'; note.style.display = 'block';
             } else {
                 shot.style.display = ''; note.style.display = 'none';

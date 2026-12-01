@@ -17,8 +17,10 @@ from aiogram.client.telegram import TelegramAPIServer
 from aiogram.types import Message
 from playwright.async_api import async_playwright, TimeoutError as PWTimeout
 
-VERSION = "2026.12.01-2"
-IDLE_SEC = int(os.getenv("BROWSER_IDLE_SEC", "120"))   # браузер закрывается после простоя
+VERSION = "2026.12.01-3"
+IDLE_SEC = int(os.getenv("BROWSER_IDLE_SEC", "20"))    # браузер закрывается после простоя
+AWAKE_MAX = int(os.getenv("BROWSER_AWAKE_MAX_SEC", "180"))  # дольше подряд браузер не работает
+COOLDOWN = int(os.getenv("BROWSER_COOLDOWN_SEC", "120"))    # пауза после принудительного закрытия
 JS_HEAP_MB = int(os.getenv("JS_HEAP_MB", "256"))
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("bridge")
@@ -75,6 +77,10 @@ class Express:
         self.proc = None
         self.browser = None
         self.last_used = 0.0
+        self.started_at = 0.0
+        self.cooldown_until = 0.0
+        self.cdp = None
+        self.img_blocked = False
         self.ws_last = 0.0        # последний кадр websocket eXpress: признак живой связи с сервером
         self.ws_since = 0.0
 
@@ -120,16 +126,28 @@ class Express:
         self.ctx = self.browser.contexts[0]
         self.page = self.ctx.pages[0] if self.ctx.pages else await self.ctx.new_page()
         self.watch_ws(self.page)
+        self.img_blocked = False
         try:   # блокировка внутри Chromium, без пересылки каждого запроса в Python
-            cdp = await self.ctx.new_cdp_session(self.page)
-            await cdp.send("Network.enable")
-            await cdp.send("Network.setBlockedURLs", {"urls": [
-                "*.ttf*", "*.woff*", "*.otf*", "*sentry*", "*.mp4*", "*.mp3*", "*.webm*", "*.ogg*"]})
+            self.cdp = await self.ctx.new_cdp_session(self.page)
+            await self.cdp.send("Network.enable")
+            await self._block(images=False)
         except Exception as e:
             ev(f"не удалось включить блокировку ресурсов: {e}", logging.WARNING)
+        try:   # без анимаций страница eXpress меньше перерисовывается
+            await self.page.emulate_media(reduced_motion="reduce")
+        except Exception:
+            pass
+        self.started_at = time.time()
         state["browser"] = "работает"
         ev("браузер запущен")
         await self.ensure_page()
+
+    async def _block(self, images: bool):
+        urls = ["*.ttf*", "*.woff*", "*.otf*", "*sentry*", "*.mp4*", "*.mp3*", "*.webm*", "*.ogg*"]
+        if images:     # после входа картинки (аватары, эмодзи, превью) для отправки не нужны; QR — до входа
+            urls += ["*.png*", "*.jpg*", "*.jpeg*", "*.gif*", "*.webp*", "*.svg*", "*.ico*"]
+        await self.cdp.send("Network.setBlockedURLs", {"urls": urls})
+        self.img_blocked = images
 
     def running(self) -> bool:
         return bool(self.proc and self.proc.poll() is None and self.page)
@@ -138,6 +156,10 @@ class Express:
         """Браузер поднимается только когда нужен: в простое его нет, памяти и CPU он не ест."""
         self.last_used = time.time()
         if not self.running():
+            wait = self.cooldown_until - time.time()
+            if wait > 0:       # после долгой работы даём CPU остыть, иначе remind перестаёт отвечать
+                state["browser"] = f"пауза {int(wait)} с для разгрузки CPU"
+                await asyncio.sleep(wait)
             state["browser"] = "запуск"
             await self.start()
         self.last_used = time.time()
@@ -191,6 +213,11 @@ class Express:
                logging.INFO if ok else logging.WARNING)
         state["logged_in"] = ok
         if ok:
+            if self.cdp and not self.img_blocked:
+                try:
+                    await self._block(images=True)
+                except Exception:
+                    pass
             try:
                 await self.dismiss_popups()
             except Exception as e:
@@ -481,7 +508,25 @@ class Express:
     async def watchdog(self):
         """Раз в 30 с: закрыть браузер после простоя; пока открыта панель без входа — ловить вход по QR."""
         while True:
-            await asyncio.sleep(30)
+            await asyncio.sleep(10)
+            if self.running() and state["logged_in"] and time.time() - self.started_at > AWAKE_MAX:
+                # предохранитель: браузер не должен часами съедать CPU, даже если очередь застряла
+                try:
+                    await asyncio.wait_for(self.lock.acquire(), 60)
+                except asyncio.TimeoutError:
+                    ev("браузер занят дольше лимита — закрываю принудительно", logging.WARNING)
+                    self.cooldown_until = time.time() + COOLDOWN
+                    if self.proc and self.proc.poll() is None:
+                        self.proc.kill()
+                    continue
+                try:
+                    self.cooldown_until = time.time() + COOLDOWN
+                    await self.sleep(f": работал дольше {AWAKE_MAX} с, пауза {COOLDOWN} с для разгрузки CPU")
+                except Exception as e:
+                    ev(f"watchdog: {e}", logging.ERROR)
+                finally:
+                    self.lock.release()
+                continue
             if self.lock.locked():
                 continue
             async with self.lock:
@@ -1170,15 +1215,20 @@ def register(flask_app):
             return r
         async def shot():
             if not ex.running():
+                if state["logged_in"]:
+                    return None                 # вход есть — не будим браузер ради картинки
                 async with ex.lock:
                     await ex.awake()
                     await ex.ensure_page()
-            ex.last_used = time.time()          # панель открыта — браузер не усыпляем
-            return await ex.page.screenshot(type="jpeg", quality=60)
+            if not state["logged_in"]:
+                ex.last_used = time.time()      # ждём сканирования QR — браузер не усыпляем
+            return await ex.page.screenshot(type="jpeg", quality=40)
         try:
             img = _run(shot(), 150)
         except Exception as e:
             return Response(f"браузер не готов: {e}", 503)
+        if img is None:
+            return Response("браузер спит", 409)
         return Response(img, mimetype="image/jpeg", headers={"Cache-Control": "no-store"})
 
     @flask_app.post("/bridge/resend")
