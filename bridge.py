@@ -17,10 +17,13 @@ from aiogram.client.telegram import TelegramAPIServer
 from aiogram.types import Message
 from playwright.async_api import async_playwright, TimeoutError as PWTimeout
 
-VERSION = "2026.12.01-4"
+VERSION = "2026.12.01-5"
 IDLE_SEC = int(os.getenv("BROWSER_IDLE_SEC", "20"))    # браузер закрывается после простоя
 AWAKE_MAX = int(os.getenv("BROWSER_AWAKE_MAX_SEC", "180"))  # дольше подряд браузер не работает
 COOLDOWN = int(os.getenv("BROWSER_COOLDOWN_SEC", "120"))    # пауза после принудительного закрытия
+MEM_GUARD_PCT = int(os.getenv("MEM_GUARD_PCT", "85"))        # при такой доле лимита памяти браузер убивается
+MEM_LIMIT_MB = int(os.getenv("MEM_LIMIT_MB", "0"))           # 0 — взять лимит из cgroup контейнера
+PW_DRIVER_HEAP_MB = os.getenv("PW_DRIVER_HEAP_MB", "")      # ограничение кучи node-драйвера Playwright
 JS_HEAP_MB = int(os.getenv("JS_HEAP_MB", "256"))
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("bridge")
@@ -68,6 +71,163 @@ def _browser_exe(pw) -> str:
     return pw.chromium.executable_path
 
 
+# ---------- Память: замер и сторож ----------
+# Когда контейнер упирается в лимит памяти, ядро начинает непрерывно вытеснять страницы, и весь
+# процесс (напоминания, Flask, мост) почти останавливается. Сторож работает в отдельном потоке ОС,
+# не зависит от цикла asyncio и убивает Chromium раньше, чем память дойдёт до лимита.
+_CG2 = Path("/sys/fs/cgroup")
+_CG1 = Path("/sys/fs/cgroup/memory")
+mem = {"limit_mb": 0, "used_mb": 0, "peak_mb": 0, "browser_mb": 0, "driver_mb": 0, "app_mb": 0,
+       "guard_kills": 0, "browser_peak_mb": 0}
+
+
+def _read_int(path: Path) -> int | None:
+    try:
+        v = path.read_text().strip()
+        return None if v == "max" else int(v)
+    except (OSError, ValueError):
+        return None
+
+
+def _cg_stat(path: Path, key: str) -> int:
+    try:
+        for line in path.read_text().splitlines():
+            k, _, v = line.partition(" ")
+            if k == key:
+                return int(v)
+    except (OSError, ValueError):
+        pass
+    return 0
+
+
+def mem_limit_bytes() -> int:
+    if MEM_LIMIT_MB:
+        return MEM_LIMIT_MB * 2 ** 20
+    v = _read_int(_CG2 / "memory.max") or _read_int(_CG1 / "memory.limit_in_bytes")
+    if v and v < 2 ** 50:
+        return v
+    return 1024 * 2 ** 20                       # лимит не виден — считаем по тарифу 1 ГБ
+
+
+def mem_used_bytes() -> int:
+    """Рабочая память контейнера без неактивного файлового кэша (его ядро отдаёт без простоя)."""
+    cur = _read_int(_CG2 / "memory.current")
+    if cur is not None:
+        return cur - _cg_stat(_CG2 / "memory.stat", "inactive_file")
+    cur = _read_int(_CG1 / "memory.usage_in_bytes")
+    if cur is not None:
+        return cur - _cg_stat(_CG1 / "memory.stat", "total_inactive_file")
+    # cgroup не виден — сумма PSS всех процессов remind (общие страницы не считаются дважды)
+    return sum(_pss_mb(p) for p in _tree(os.getpid())) * 2 ** 20
+
+
+def _pss_mb(pid: int) -> int:
+    try:
+        for line in Path(f"/proc/{pid}/smaps_rollup").read_text().splitlines():
+            if line.startswith("Pss:"):
+                return int(line.split()[1]) // 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return _rss_mb(pid)
+
+
+def _rss_mb(pid: int) -> int:
+    try:
+        for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1]) // 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0
+
+
+def _children(pid: int) -> list[int]:
+    out = []
+    for d in Path("/proc").iterdir():
+        if d.name.isdigit():
+            try:
+                if int((d / "stat").read_text().rsplit(")", 1)[1].split()[1]) == pid:
+                    out.append(int(d.name))
+            except (OSError, ValueError, IndexError):
+                pass
+    return out
+
+
+def _tree(pid: int) -> list[int]:
+    todo, seen = [pid], []
+    while todo:
+        p = todo.pop()
+        seen.append(p)
+        todo += _children(p)
+    return seen
+
+
+def mem_snapshot():
+    me = os.getpid()
+    br = ex.proc.pid if ex.proc and ex.proc.poll() is None else None
+    br_pids = set(_tree(br)) if br else set()
+    driver = sum(_pss_mb(p) for c in _children(me) if c not in br_pids for p in _tree(c))
+    mem.update(limit_mb=mem_limit_bytes() // 2 ** 20, used_mb=max(0, mem_used_bytes()) // 2 ** 20,
+               browser_mb=sum(_pss_mb(p) for p in br_pids), driver_mb=driver, app_mb=_pss_mb(me))
+    mem["peak_mb"] = max(mem["peak_mb"], mem["used_mb"])
+    mem["browser_peak_mb"] = max(mem["browser_peak_mb"], mem["browser_mb"])
+
+
+def _mem_line() -> str:
+    return (f"память: {mem['used_mb']} из {mem['limit_mb']} МиБ — remind {mem['app_mb']}, "
+            f"драйвер {mem['driver_mb']}, браузер {mem['browser_mb']} (пик браузера {mem['browser_peak_mb']})")
+
+
+def _mem_guard():
+    import signal
+    last_log = 0.0
+    while True:
+        time.sleep(1)
+        try:
+            proc = ex.proc
+            if not proc or proc.poll() is not None:
+                continue
+            used, limit = mem_used_bytes(), mem_limit_bytes()
+            if used and used > limit * MEM_GUARD_PCT / 100:
+                mem_snapshot()
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)  # браузер со всеми его процессами
+                except OSError:
+                    proc.kill()
+                ex.cooldown_until = time.time() + COOLDOWN
+                mem["guard_kills"] += 1
+                ev(f"сторож памяти: браузер остановлен на {used // 2 ** 20} из {limit // 2 ** 20} МиБ "
+                   f"(порог {MEM_GUARD_PCT}%), пауза {COOLDOWN} с; {_mem_line()}", logging.WARNING)
+                state["last_error"] = f"{time.strftime('%H:%M:%S')} браузеру не хватило памяти"
+                last_log = time.time()
+            elif time.time() - last_log > 30:
+                mem_snapshot()
+                log.info(_mem_line())
+                last_log = time.time()
+        except Exception as e:
+            log.warning(f"сторож памяти: {e}")
+
+
+def _clean_profile_cache(profile: Path):
+    """Кэши Chromium перед запуском: вход и данные eXpress (cookies, IndexedDB, Local Storage) не трогаем."""
+    import shutil
+    for sub in ("Default/Cache", "Default/Code Cache", "Default/GPUCache", "Default/DawnCache",
+                "Default/DawnGraphiteCache", "Default/DawnWebGPUCache", "GrShaderCache", "ShaderCache",
+                "GraphiteDawnCache", "Default/Service Worker/CacheStorage"):
+        shutil.rmtree(profile / sub, ignore_errors=True)
+
+
+def _dir_mb(path: Path) -> int:
+    total = 0
+    for root, _, files in os.walk(path):
+        for f in files:
+            try:
+                total += os.path.getsize(os.path.join(root, f))
+            except OSError:
+                pass
+    return total // 2 ** 20
+
+
 class Express:
     def __init__(self):
         self.lock = asyncio.Lock()
@@ -89,14 +249,23 @@ class Express:
         урезанной памятью, чтобы не душить Flask и напоминания; Playwright цепляется по CDP."""
         import subprocess, socket
         if not self.pw:
+            if PW_DRIVER_HEAP_MB:
+                os.environ["NODE_OPTIONS"] = f"--max-old-space-size={PW_DRIVER_HEAP_MB}"
             self.pw = await async_playwright().start()
             _renice_children()   # драйвер Playwright (node) тоже на низкий приоритет
         profile = DATA / "chrome-profile"
         profile.mkdir(parents=True, exist_ok=True)
+        _clean_profile_cache(profile)
+        try:
+            idb = _dir_mb(profile / "Default" / "IndexedDB")
+            ev(f"профиль браузера: {_dir_mb(profile)} МБ, из них IndexedDB eXpress {idb} МБ")
+        except Exception:
+            pass
         for f in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
             (profile / f).unlink(missing_ok=True)     # остатки после перезапуска контейнера
         if self.proc and self.proc.poll() is None:
             self.proc.kill()
+        mem["browser_peak_mb"] = 0
         with socket.socket() as sk:
             sk.bind(("127.0.0.1", 0)); port = sk.getsockname()[1]
         cmd = ["nice", "-n", "15", _browser_exe(self.pw), "--headless",
@@ -106,9 +275,12 @@ class Express:
                "--disable-component-update", "--disable-default-apps", "--no-first-run",
                "--mute-audio", "--single-process", "--enable-low-end-device-mode",
                "--disable-features=site-per-process,Translate,MediaRouter,OptimizationHints",
-               f"--js-flags=--max-old-space-size={JS_HEAP_MB}",
+               f"--js-flags=--max-old-space-size={JS_HEAP_MB} --max-semi-space-size=2 --optimize-for-size",
+               "--disk-cache-size=1", "--media-cache-size=1", "--aggressive-cache-discard",
+               "--disable-back-forward-cache", "--disable-breakpad", "--disable-crash-reporter",
                "--window-size=900,700", "--lang=ru-RU", "about:blank"]
-        self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                     start_new_session=True)   # своя группа — сторож убьёт её целиком
         try:   # при нехватке памяти ядро должно убить Chromium, а не процесс с напоминаниями
             Path(f"/proc/{self.proc.pid}/oom_score_adj").write_text("1000")
         except OSError:
@@ -179,8 +351,19 @@ class Express:
         else:
             self.proc.kill()
         self.proc = self.page = self.ctx = self.browser = None
+        await self._stop_driver()
         state["browser"] = "спит (запустится при новом сообщении)"
-        ev(f"браузер закрыт{reason}")
+        mem_snapshot()
+        ev(f"браузер закрыт{reason}; {_mem_line()}")
+
+    async def _stop_driver(self):
+        """Драйвер Playwright (node) без браузера не нужен, а память держит — гасим вместе с браузером."""
+        if self.pw:
+            try:
+                await asyncio.wait_for(self.pw.stop(), 15)
+            except Exception:
+                pass
+            self.pw = None
 
     async def ensure_page(self) -> bool:
         """Открывает corp.express, если вкладка ещё не там; ошибки сети не роняют мост."""
@@ -553,6 +736,7 @@ class Express:
                     if self.proc and self.proc.poll() is not None:
                         ev(f"Chromium завершился (код {self.proc.returncode})", logging.ERROR)
                         self.proc = self.page = self.ctx = self.browser = None
+                        await self._stop_driver()
                         state["browser"] = "спит (запустится при новом сообщении)"
                     if not self.running():
                         continue
@@ -1183,6 +1367,7 @@ def start_background() -> bool:
         return False
     import threading
     threading.Thread(target=_thread, name="tg2express", daemon=True).start()
+    threading.Thread(target=_mem_guard, name="mem-guard", daemon=True).start()
     return True
 
 
@@ -1209,7 +1394,7 @@ def register(flask_app):
     def bridge_health():
         return jsonify(status="ok", version=VERSION, logged_in=state["logged_in"],
                        browser=state["browser"], telegram=state["telegram"],
-                       sent=state["sent"], failed=state["failed"])
+                       sent=state["sent"], failed=state["failed"], pending=len(outbox), mem=mem)
 
     @flask_app.get("/bridge")
     @flask_app.get("/bridge/")
