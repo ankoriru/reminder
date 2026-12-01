@@ -17,7 +17,7 @@ from aiogram.client.telegram import TelegramAPIServer
 from aiogram.types import Message
 from playwright.async_api import async_playwright, TimeoutError as PWTimeout
 
-VERSION = "2026.12.01-3"
+VERSION = "2026.12.01-4"
 IDLE_SEC = int(os.getenv("BROWSER_IDLE_SEC", "20"))    # браузер закрывается после простоя
 AWAKE_MAX = int(os.getenv("BROWSER_AWAKE_MAX_SEC", "180"))  # дольше подряд браузер не работает
 COOLDOWN = int(os.getenv("BROWSER_COOLDOWN_SEC", "120"))    # пауза после принудительного закрытия
@@ -125,7 +125,7 @@ class Express:
             raise RuntimeError("Chromium не ответил за 60 с")
         self.ctx = self.browser.contexts[0]
         self.page = self.ctx.pages[0] if self.ctx.pages else await self.ctx.new_page()
-        self.watch_ws(self.page)
+        await self.watch_ws(self.page)
         self.img_blocked = False
         try:   # блокировка внутри Chromium, без пересылки каждого запроса в Python
             self.cdp = await self.ctx.new_cdp_session(self.page)
@@ -414,23 +414,42 @@ class Express:
                 return False
 
     # ---------- отправка с подтверждением доставки ----------
-    def watch_ws(self, page):
-        def on_ws(ws):
-            if "socket" not in ws.url:
-                return
-            def frame(_):
-                if time.time() - self.ws_last > 60:
-                    self.ws_since = time.time()
-                self.ws_last = time.time()
-            ws.on("framereceived", frame)
-            ws.on("close", lambda _: setattr(self, "ws_last", 0.0))
-        page.on("websocket", on_ws)
+    async def watch_ws(self, page):
+        """Признак живой связи считает сама страница: раньше каждый кадр websocket eXpress
+        передавался в Python, и при частых кадрах это забирало CPU у напоминаний и Flask."""
+        js = """(() => {
+            const W = window.WebSocket;
+            if (!W || W.__bridge) return;
+            window.__wsLast = 0; window.__wsSince = 0;
+            function X(...a) {
+                const ws = new W(...a);
+                if (String(a[0]).includes('socket')) {
+                    ws.addEventListener('message', () => {
+                        const n = Date.now();
+                        if (n - window.__wsLast > 60000) window.__wsSince = n;
+                        window.__wsLast = n;
+                    });
+                    ws.addEventListener('close', () => { window.__wsLast = 0; });
+                }
+                return ws;
+            }
+            X.prototype = W.prototype;
+            for (const k of ['CONNECTING', 'OPEN', 'CLOSING', 'CLOSED']) X[k] = W[k];
+            X.__bridge = true;
+            window.WebSocket = X;
+        })()"""
+        await page.add_init_script(js)
 
-    def connected_for(self) -> float:
+    async def connected_for(self) -> float:
         """Сколько секунд подряд живо соединение с сервером eXpress (0 — нет связи)."""
-        if time.time() - self.ws_last > 60:          # heartbeat Phoenix идёт каждые 30 с
+        try:
+            last, since = await self.page.evaluate("() => [window.__wsLast || 0, window.__wsSince || 0]")
+        except Exception:
             return 0.0
-        return time.time() - self.ws_since
+        now = time.time() * 1000
+        if not last or now - last > 60000:           # heartbeat Phoenix идёт каждые 30 с
+            return 0.0
+        return (now - since) / 1000
 
     async def my_ids(self) -> list[str]:
         return await self.page.evaluate(
@@ -1032,7 +1051,7 @@ async def deliver_send(item):
             st = await ex.wait_status(item["ex"], 60)
             if confirmed(st):
                 return _done(item, True, f"сообщение {n} от {item.get('who')} (после проверки №{cycle})")
-            if st == "absent" and ex.connected_for() >= 30 and await ex.my_ids():
+            if st == "absent" and await ex.connected_for() >= 30 and await ex.my_ids():
                 # связь есть, чат загружен, а сообщения нет ни в чате, ни в очереди eXpress
                 ev(f"сообщение {n} не найдено в eXpress при живой связи — отправлю заново", logging.WARNING)
                 item.pop("ex", None)
