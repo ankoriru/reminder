@@ -17,7 +17,7 @@ from aiogram.client.telegram import TelegramAPIServer
 from aiogram.types import Message
 from playwright.async_api import async_playwright, TimeoutError as PWTimeout
 
-VERSION = "2026.12.01-6"
+VERSION = "2026.12.01-7"
 IDLE_SEC = int(os.getenv("BROWSER_IDLE_SEC", "20"))    # браузер закрывается после простоя
 AWAKE_MAX = int(os.getenv("BROWSER_AWAKE_MAX_SEC", "180"))  # дольше подряд браузер не работает
 COOLDOWN = int(os.getenv("BROWSER_COOLDOWN_SEC", "120"))    # пауза после принудительного закрытия
@@ -80,7 +80,7 @@ def _browser_exe(pw) -> str:
 _CG2 = Path("/sys/fs/cgroup")
 _CG1 = Path("/sys/fs/cgroup/memory")
 mem = {"limit_mb": 0, "used_mb": 0, "peak_mb": 0, "browser_mb": 0, "driver_mb": 0, "app_mb": 0,
-       "guard_kills": 0, "browser_peak_mb": 0, "ws_mb": 0, "psi_pct": 0, "psi_peak_pct": 0}
+       "guard_kills": 0, "browser_peak_mb": 0, "ws_mb": 0, "psi_pct": 0, "psi_peak_pct": 0, "shmem_mb": 0}
 
 
 def _read_int(path: Path) -> int | None:
@@ -129,7 +129,11 @@ def _cg_mem() -> tuple[int, int] | None:
             pass
         act, inact = st.get(pre + "active_file", 0), st.get(pre + "inactive_file", 0)
         mapped = st.get("file_mapped", st.get("total_mapped_file", 0))
-        return max(0, cur - act - inact + mapped), max(0, cur - inact)
+        # shmem (общая память Chromium через memfd) уже входит в cur - act - inact и при этом
+        # попадает в file_mapped — без вычитания она считалась дважды (912 МиБ при реальных ~850)
+        shmem = st.get(pre + "shmem", 0)
+        mem["shmem_mb"] = shmem // 2 ** 20
+        return max(0, min(cur, cur - act - inact + max(0, mapped - shmem))), max(0, cur - inact)
     return None
 
 
@@ -215,7 +219,7 @@ def mem_snapshot():
 
 
 def _mem_line() -> str:
-    return (f"память: {mem['used_mb']} из {mem['limit_mb']} МиБ (с кэшем {mem['ws_mb']}) — remind {mem['app_mb']}, "
+    return (f"память: {mem['used_mb']} из {mem['limit_mb']} МиБ (с кэшем {mem['ws_mb']}, общая {mem['shmem_mb']}) — remind {mem['app_mb']}, "
             f"драйвер {mem['driver_mb']}, браузер {mem['browser_mb']} (пик браузера {mem['browser_peak_mb']}); "
             f"ожидание памяти {mem['psi_pct']}% (пик {mem['psi_peak_pct']}%)")
 
