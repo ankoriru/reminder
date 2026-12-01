@@ -17,13 +17,15 @@ from aiogram.client.telegram import TelegramAPIServer
 from aiogram.types import Message
 from playwright.async_api import async_playwright, TimeoutError as PWTimeout
 
-VERSION = "2026.12.01-5"
+VERSION = "2026.12.01-6"
 IDLE_SEC = int(os.getenv("BROWSER_IDLE_SEC", "20"))    # браузер закрывается после простоя
 AWAKE_MAX = int(os.getenv("BROWSER_AWAKE_MAX_SEC", "180"))  # дольше подряд браузер не работает
 COOLDOWN = int(os.getenv("BROWSER_COOLDOWN_SEC", "120"))    # пауза после принудительного закрытия
-MEM_GUARD_PCT = int(os.getenv("MEM_GUARD_PCT", "85"))        # при такой доле лимита памяти браузер убивается
+MEM_GUARD_PCT = int(os.getenv("MEM_GUARD_PCT", "90"))        # при такой доле лимита памяти браузер убивается
+MEM_PSI_PCT = int(os.getenv("MEM_PSI_PCT", "40"))          # или когда процессы столько % времени ждут память (0 — не следить)
 MEM_LIMIT_MB = int(os.getenv("MEM_LIMIT_MB", "0"))           # 0 — взять лимит из cgroup контейнера
-PW_DRIVER_HEAP_MB = os.getenv("PW_DRIVER_HEAP_MB", "")      # ограничение кучи node-драйвера Playwright
+# node-драйвер Playwright без JIT занимает около 63 МиБ вместо 83; кучу не ограничиваем — через него идут вложения
+PW_NODE_OPTIONS = os.getenv("PW_NODE_OPTIONS", "--jitless --max-semi-space-size=1")
 JS_HEAP_MB = int(os.getenv("JS_HEAP_MB", "256"))
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("bridge")
@@ -78,7 +80,7 @@ def _browser_exe(pw) -> str:
 _CG2 = Path("/sys/fs/cgroup")
 _CG1 = Path("/sys/fs/cgroup/memory")
 mem = {"limit_mb": 0, "used_mb": 0, "peak_mb": 0, "browser_mb": 0, "driver_mb": 0, "app_mb": 0,
-       "guard_kills": 0, "browser_peak_mb": 0}
+       "guard_kills": 0, "browser_peak_mb": 0, "ws_mb": 0, "psi_pct": 0, "psi_peak_pct": 0}
 
 
 def _read_int(path: Path) -> int | None:
@@ -109,16 +111,53 @@ def mem_limit_bytes() -> int:
     return 1024 * 2 ** 20                       # лимит не виден — считаем по тарифу 1 ГБ
 
 
+def _cg_mem() -> tuple[int, int] | None:
+    """(занято, рабочий набор) в байтах. «Занято» — то, что ядро не может просто выбросить:
+    память процессов, shmem, память ядра и файлы, отображённые в процессы (код программ).
+    Файловый кэш, который никто не держит (например, от убитого Chromium), сюда не входит —
+    его ядро отдаёт быстро. «Рабочий набор» — как на графике Amvera: всё, кроме неактивного кэша."""
+    for root, cur_f, pre in ((_CG2, "memory.current", ""), (_CG1, "memory.usage_in_bytes", "total_")):
+        cur = _read_int(root / cur_f)
+        if cur is None:
+            continue
+        st = {}
+        try:
+            for line in (root / "memory.stat").read_text().splitlines():
+                k, _, v = line.partition(" ")
+                st[k] = int(v)
+        except (OSError, ValueError):
+            pass
+        act, inact = st.get(pre + "active_file", 0), st.get(pre + "inactive_file", 0)
+        mapped = st.get("file_mapped", st.get("total_mapped_file", 0))
+        return max(0, cur - act - inact + mapped), max(0, cur - inact)
+    return None
+
+
 def mem_used_bytes() -> int:
-    """Рабочая память контейнера без неактивного файлового кэша (его ядро отдаёт без простоя)."""
-    cur = _read_int(_CG2 / "memory.current")
-    if cur is not None:
-        return cur - _cg_stat(_CG2 / "memory.stat", "inactive_file")
-    cur = _read_int(_CG1 / "memory.usage_in_bytes")
-    if cur is not None:
-        return cur - _cg_stat(_CG1 / "memory.stat", "total_inactive_file")
+    v = _cg_mem()
+    if v:
+        return v[0]
     # cgroup не виден — сумма PSS всех процессов remind (общие страницы не считаются дважды)
     return sum(_pss_mb(p) for p in _tree(os.getpid())) * 2 ** 20
+
+
+class _Psi:
+    """Доля времени, когда процессы контейнера ждут память (PSI, cgroup v2). Это и есть признак
+    «ядро непрерывно вытесняет страницы» — с ним remind переставал отвечать."""
+    def __init__(self):
+        self.last = None
+
+    def share(self) -> float | None:
+        try:
+            line = (_CG2 / "memory.pressure").read_text().splitlines()[0]   # some avg10=… total=мкс
+            total = int(line.rsplit("total=", 1)[1])
+        except (OSError, ValueError, IndexError):
+            return None
+        now = time.monotonic()
+        prev, self.last = self.last, (now, total)
+        if not prev or now <= prev[0]:
+            return 0.0
+        return min(100.0, (total - prev[1]) / 1e6 / (now - prev[0]) * 100)
 
 
 def _pss_mb(pid: int) -> int:
@@ -167,28 +206,43 @@ def mem_snapshot():
     br = ex.proc.pid if ex.proc and ex.proc.poll() is None else None
     br_pids = set(_tree(br)) if br else set()
     driver = sum(_pss_mb(p) for c in _children(me) if c not in br_pids for p in _tree(c))
+    cg = _cg_mem()
     mem.update(limit_mb=mem_limit_bytes() // 2 ** 20, used_mb=max(0, mem_used_bytes()) // 2 ** 20,
+               ws_mb=(cg[1] if cg else 0) // 2 ** 20,
                browser_mb=sum(_pss_mb(p) for p in br_pids), driver_mb=driver, app_mb=_pss_mb(me))
     mem["peak_mb"] = max(mem["peak_mb"], mem["used_mb"])
     mem["browser_peak_mb"] = max(mem["browser_peak_mb"], mem["browser_mb"])
 
 
 def _mem_line() -> str:
-    return (f"память: {mem['used_mb']} из {mem['limit_mb']} МиБ — remind {mem['app_mb']}, "
-            f"драйвер {mem['driver_mb']}, браузер {mem['browser_mb']} (пик браузера {mem['browser_peak_mb']})")
+    return (f"память: {mem['used_mb']} из {mem['limit_mb']} МиБ (с кэшем {mem['ws_mb']}) — remind {mem['app_mb']}, "
+            f"драйвер {mem['driver_mb']}, браузер {mem['browser_mb']} (пик браузера {mem['browser_peak_mb']}); "
+            f"ожидание памяти {mem['psi_pct']}% (пик {mem['psi_peak_pct']}%)")
 
 
 def _mem_guard():
     import signal
     last_log = 0.0
+    psi = _Psi()
+    hot = 0                              # сколько замеров подряд процессы ждут память
     while True:
-        time.sleep(1)
+        time.sleep(0.5)                  # при загрузке eXpress браузер растёт на 30+ МиБ в секунду
         try:
+            share = psi.share()
+            if share is not None:
+                mem["psi_pct"] = round(share)
+                mem["psi_peak_pct"] = max(mem["psi_peak_pct"], mem["psi_pct"])
             proc = ex.proc
             if not proc or proc.poll() is not None:
+                hot = 0
                 continue
             used, limit = mem_used_bytes(), mem_limit_bytes()
-            if used and used > limit * MEM_GUARD_PCT / 100:
+            hot = hot + 1 if MEM_PSI_PCT and share is not None and share >= MEM_PSI_PCT else 0
+            over = used and used > limit * MEM_GUARD_PCT / 100
+            if over or hot >= 4:         # 4 замера = 2 с подряд
+                why = (f"на {used // 2 ** 20} из {limit // 2 ** 20} МиБ (порог {MEM_GUARD_PCT}%)" if over else
+                       f"процессы {mem['psi_pct']}% времени ждут память (порог {MEM_PSI_PCT}%)")
+                hot = 0
                 mem_snapshot()
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)  # браузер со всеми его процессами
@@ -196,8 +250,7 @@ def _mem_guard():
                     proc.kill()
                 ex.cooldown_until = time.time() + COOLDOWN
                 mem["guard_kills"] += 1
-                ev(f"сторож памяти: браузер остановлен на {used // 2 ** 20} из {limit // 2 ** 20} МиБ "
-                   f"(порог {MEM_GUARD_PCT}%), пауза {COOLDOWN} с; {_mem_line()}", logging.WARNING)
+                ev(f"сторож памяти: браузер остановлен {why}, пауза {COOLDOWN} с; {_mem_line()}", logging.WARNING)
                 state["last_error"] = f"{time.strftime('%H:%M:%S')} браузеру не хватило памяти"
                 last_log = time.time()
             elif time.time() - last_log > 30:
@@ -249,8 +302,8 @@ class Express:
         урезанной памятью, чтобы не душить Flask и напоминания; Playwright цепляется по CDP."""
         import subprocess, socket
         if not self.pw:
-            if PW_DRIVER_HEAP_MB:
-                os.environ["NODE_OPTIONS"] = f"--max-old-space-size={PW_DRIVER_HEAP_MB}"
+            if PW_NODE_OPTIONS:
+                os.environ["NODE_OPTIONS"] = PW_NODE_OPTIONS
             self.pw = await async_playwright().start()
             _renice_children()   # драйвер Playwright (node) тоже на низкий приоритет
         profile = DATA / "chrome-profile"
@@ -1304,7 +1357,8 @@ async def outbox_worker():
         except Exception as e:
             errors += 1
             ev(f"очередь (ошибка №{errors}): {str(e).splitlines()[0]}", logging.ERROR)
-            if time.time() - item.get("t", time.time()) > DELIVERY_TIMEOUT:
+            first = item.setdefault("err_t", time.time())   # отсчёт с первой ошибки, а не с постановки в очередь:
+            if time.time() - first > DELIVERY_TIMEOUT:      # пока remind стоял, попыток не было
                 # не держим очередь бесконечно: помечаем и идём дальше
                 _done(item, False, f"{item['kind']} сообщения {item.get('tg')}: ошибка браузера eXpress "
                                    f"дольше {DELIVERY_TIMEOUT // 60} мин")

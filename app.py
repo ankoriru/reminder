@@ -1,6 +1,7 @@
 import os
 import sqlite3
-import pandas as pd
+from lowmem import lazy
+pd = lazy("pandas")   # pandas (около 50 МиБ) загружается только при импорте и выгрузке Excel
 import io
 import asyncio
 import threading

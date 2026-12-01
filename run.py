@@ -1,5 +1,7 @@
 """Точка входа контейнера remind: напоминания (app.py) + мост Telegram → eXpress (bridge.py)."""
 import os
+import lowmem
+lowmem.lazy_aiogram()       # до импорта app и bridge: схемы aiogram строятся по мере надобности
 import app as remind         # инициализирует БД, бота напоминаний и планировщик, как раньше
 from app import app
 import bridge
