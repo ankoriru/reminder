@@ -542,8 +542,19 @@
                 info.appendChild(bridgeLine('В очереди / ждут подтверждения', String(d.pending || 0)));
                 info.appendChild(bridgeLine('Не доставлено', String(d.failed || 0)));
                 (d.undelivered || []).forEach(function (u) {
-                    info.appendChild(bridgeLine('✗ ' + u.time, 'TG #' + u.tg + ' «' + u.text + '» — ' + u.reason));
+                    const row = bridgeLine('✗ ' + u.time, 'TG #' + u.tg + ' «' + u.text + '» — ' + u.reason +
+                        (u.resent ? ' (переотправлялось: ' + u.resent + ')' : '') + ' ');
+                    const b = document.createElement('button');
+                    b.type = 'button'; b.className = 'btn-test'; b.textContent = '↻ Отправить заново';
+                    b.onclick = function () { bridgeResend(u.id, b); };
+                    row.appendChild(b); info.appendChild(row);
                 });
+                if ((d.undelivered || []).length > 1) {
+                    const b = document.createElement('button');
+                    b.type = 'button'; b.className = 'btn-test'; b.textContent = '↻ Отправить заново все недоставленные';
+                    b.onclick = function () { bridgeResend(null, b); };
+                    info.appendChild(b);
+                }
                 info.appendChild(bridgeLine('Последняя ошибка', d.last_error || '—'));
                 info.appendChild(bridgeLine('Версия', d.version));
                 const lg = document.getElementById('br-login');
@@ -566,6 +577,15 @@
                     shot.src = '/bridge/screenshot.png?' + Date.now();
                 }
             }
+        }
+        async function bridgeResend(id, btn) {
+            btn.disabled = true; btn.textContent = '⏳ Ставлю в очередь…';
+            try {
+                const r = await fetch('/bridge/resend', {method: 'POST', headers: {'Content-Type': 'application/json'},
+                                                         body: JSON.stringify(id ? {id: id} : {})});
+                if (!r.ok) throw new Error('сервер ответил ' + r.status);
+            } catch (e) { alert('Не удалось поставить в очередь: ' + e); }
+            bridgeRefresh();
         }
         async function bridgeReload() {
             const btn = document.getElementById('br-reload');

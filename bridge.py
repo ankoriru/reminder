@@ -17,7 +17,7 @@ from aiogram.client.telegram import TelegramAPIServer
 from aiogram.types import Message
 from playwright.async_api import async_playwright, TimeoutError as PWTimeout
 
-VERSION = "2026.12.01-1"
+VERSION = "2026.12.01-2"
 IDLE_SEC = int(os.getenv("BROWSER_IDLE_SEC", "120"))   # браузер закрывается после простоя
 JS_HEAP_MB = int(os.getenv("JS_HEAP_MB", "256"))
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -801,8 +801,54 @@ async def resend_last_bot_once(span: int = 300):
 OUTBOX_FILE = DATA / "bridge_outbox.json"
 OUTBOX_DIR = DATA / "outbox"
 outbox: list = []
-undelivered: deque = deque(maxlen=20)
+FAILED_FILE = DATA / "bridge_failed.json"
+FAILED_MAX = 20
+failed: list = []          # недоставленные целиком (с вложением) — для переотправки, новые в начале
 _wake = asyncio.Event()
+
+
+def save_failed():
+    try:
+        tmp = FAILED_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(failed, ensure_ascii=False))
+        tmp.replace(FAILED_FILE)
+    except Exception as e:
+        log.warning(f"не удалось сохранить список недоставленных: {e}")
+
+
+def load_failed():
+    global failed
+    try:
+        failed = json.loads(FAILED_FILE.read_text())
+    except Exception:
+        failed = []
+
+
+def _undelivered_view() -> list:
+    return [{"id": f["fid"], "time": f["failed_at"], "tg": f.get("tg"), "kind": f["kind"],
+             "text": _preview(f), "reason": f["reason"], "resent": f.get("resent", 0)} for f in failed]
+
+
+def resend(fid: str | None = None) -> int:
+    """Возвращает недоставленные в очередь (одно по id или все). Выполняется в цикле моста.
+
+    Поля ex/stage сохраняются: если копия всё же дошла до eXpress, deliver_send найдёт её
+    по id или тексту и не отправит второй раз.
+    """
+    picked = [f for f in failed if fid is None or f["fid"] == fid]
+    for f in reversed(picked):                     # старые первыми — сохраняем порядок
+        failed.remove(f)
+        item = {k: v for k, v in f.items() if k not in ("fid", "failed_at", "reason")}
+        item.update(t=time.time(), tries=0, resent=f.get("resent", 0) + 1)
+        if item.get("file") and not Path(item["file"]).exists():
+            item.pop("file")                       # вложение потеряно — отправим хотя бы текст
+        outbox.append(item)
+        ev(f"переотправка: сообщение {item.get('tg')} снова в очереди (раз {item['resent']})")
+    if picked:
+        save_failed()
+        save_outbox()
+        _wake.set()
+    return len(picked)
 
 
 def save_outbox():
@@ -855,10 +901,16 @@ def _done(item, ok: bool, note: str):
         ev(f"✓ доставлено: {note}")
     else:
         state["failed"] += 1
-        undelivered.appendleft({"time": time.strftime("%d.%m %H:%M:%S"), "tg": item.get("tg"),
-                                "kind": item["kind"], "text": _preview(item), "reason": note})
+        failed.insert(0, dict(item, fid=os.urandom(6).hex(), failed_at=time.strftime("%d.%m %H:%M:%S"),
+                              reason=note))
+        for old in failed[FAILED_MAX:]:            # вытесненные — вложение больше не нужно
+            if old.get("file"):
+                Path(old["file"]).unlink(missing_ok=True)
+        del failed[FAILED_MAX:]
+        save_failed()
         state["last_error"] = f"{time.strftime('%H:%M:%S')} не доставлено: {note}"
         ev(f"✗ НЕ доставлено: {note}", logging.ERROR)
+        return                                     # вложение храним для переотправки
     f = item.get("file")
     if f:
         Path(f).unlink(missing_ok=True)
@@ -1034,6 +1086,7 @@ async def _main():
     asyncio.create_task(ex.watchdog())
     asyncio.create_task(deletion_watch())
     load_outbox()
+    load_failed()
     asyncio.create_task(outbox_worker())
     asyncio.create_task(resend_last_bot_once())
     # handle_as_tasks=False: строго по порядку; необработанные апдейты Telegram отдаст повторно
@@ -1108,7 +1161,7 @@ def register(flask_app):
                        telegram=state["telegram"], logged_in=state["logged_in"],
                        express_chat=EX_CHAT, tg_chat_id=TG_CHAT_ID, sent=state["sent"],
                        failed=state["failed"], delivered=state["delivered"], pending=len(outbox),
-                       undelivered=list(undelivered), last_ok=fmt(state["last_ok"]),
+                       undelivered=_undelivered_view(), last_ok=fmt(state["last_ok"]),
                        last_error=state["last_error"], events=list(events))
 
     @flask_app.get("/bridge/screenshot.png")
@@ -1127,6 +1180,19 @@ def register(flask_app):
         except Exception as e:
             return Response(f"браузер не готов: {e}", 503)
         return Response(img, mimetype="image/jpeg", headers={"Cache-Control": "no-store"})
+
+    @flask_app.post("/bridge/resend")
+    def bridge_resend():
+        if (r := need_auth()):
+            return r
+        fid = (request.get_json(silent=True) or {}).get("id") or None   # без id — все недоставленные
+        async def go():
+            return resend(fid)
+        try:
+            n = _run(go(), 20)
+        except Exception as e:
+            return jsonify(ok=False, error=str(e)), 500
+        return jsonify(ok=True, queued=n)
 
     @flask_app.post("/bridge/reload")
     def bridge_reload():
