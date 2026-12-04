@@ -76,3 +76,31 @@ def test_delete_fails_fast_and_logs_diagnostics():
     assert r is False
     assert took < 15, f"неудачное удаление заняло {took:.1f} с"
     assert any("Видно на странице" in e for e in bridge.events)
+
+
+async def _edit_on(variant):
+    async with pw_api.async_playwright() as pw:
+        try:
+            b = await pw.chromium.launch()
+        except Exception as e:
+            pytest.skip(f"Chromium недоступен: {e}")
+        page = await b.new_page()
+        await page.set_content(page_html(variant))
+        ex = bridge.ex
+        ex.page = page
+
+        async def yes():
+            return True
+
+        async def nothing():
+            return None
+        ex.awake, ex.check_login, ex.open_chat = nothing, yes, nothing
+        bridge.state["logged_in"] = True
+        r = await ex.edit("m1", "Андрей К:\nновый")
+        await b.close()
+        return r
+
+
+def test_edit_reports_missing_menu_item():
+    """В меню нет «Изменить» (неотправленное или старое сообщение) — мост это различает."""
+    assert asyncio.run(_edit_on("text")) == "noedit"

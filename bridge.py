@@ -17,7 +17,7 @@ from aiogram.client.telegram import TelegramAPIServer
 from aiogram.types import Message
 from playwright.async_api import async_playwright, TimeoutError as PWTimeout
 
-VERSION = "2026.12.04-4"
+VERSION = "2026.12.04-5"
 IDLE_SEC = int(os.getenv("BROWSER_IDLE_SEC", "20"))    # браузер закрывается после простоя
 AWAKE_MAX = int(os.getenv("BROWSER_AWAKE_MAX_SEC", "180"))  # дольше подряд браузер не работает
 COOLDOWN = int(os.getenv("BROWSER_COOLDOWN_SEC", "120"))    # пауза после принудительного закрытия
@@ -42,7 +42,8 @@ DEL_CHECK_SEC = int(os.getenv("DELETE_CHECK_SEC", "120"))     # как част�
 DEL_WINDOW_H = int(os.getenv("DELETE_WINDOW_HOURS", "48"))    # за какой срок отслеживать удаления
 DELIVERY_TIMEOUT = int(os.getenv("DELIVERY_TIMEOUT_SEC", "900"))  # сколько ждать подтверждения доставки
 MAX_TRIES = int(os.getenv("MAX_SEND_TRIES", "3"))
-DELETE_TIMEOUT = int(os.getenv("DELETE_TIMEOUT_SEC", "60"))       # предел одной попытки удаления                  # сколько раз можно отправить заново
+DELETE_TIMEOUT = int(os.getenv("DELETE_TIMEOUT_SEC", "60"))       # предел одной попытки удаления
+MAX_AGE = float(os.getenv("MAX_QUEUE_HOURS", "8")) * 3600          # дольше сообщение не ждёт: убирается из очереди                  # сколько раз можно отправить заново
 MAX_FILE = int(os.environ.get("MAX_FILE_MB", "20")) * 1024 * 1024
 WEB_URL = "https://corp.express/"
 
@@ -540,8 +541,9 @@ class Express:
             ".filter(e => e.querySelector('.chat-message__bubble--my')); "
             "return m.length ? m[m.length - 1].id || null : null; }")
 
-    async def edit(self, ex_id: str, text: str) -> bool:
-        """Правит своё сообщение в eXpress по его id. False — сообщение не найдено или правка не удалась."""
+    async def edit(self, ex_id: str, text: str):
+        """Правит своё сообщение в eXpress по его id. False — не найдено или правка не удалась;
+        "noedit" — eXpress не предлагает «Изменить» (сообщение не отправлено на сервер или слишком старое)."""
         if not state["logged_in"]:
             return False
         async with self.lock:
@@ -565,8 +567,9 @@ class Express:
                     has_text=re.compile(r"^\s*(Edit|Изменить|Редактировать)\s*$"))
                 if not await item.count():
                     await p.keyboard.press("Escape")
-                    ev("в меню сообщения нет пункта «Изменить»", logging.WARNING)
-                    return False
+                    ev(f"eXpress не даёт изменить сообщение {ex_id}: в его меню нет пункта «Изменить»",
+                       logging.WARNING)
+                    return "noedit"
                 await item.first.evaluate("e => e.click()")   # меню бывает за краем окна
                 await p.wait_for_timeout(800)
                 box = p.locator(S_INPUT).first
@@ -1074,7 +1077,48 @@ async def on_edit(m: Message):
     if old is not None and old == body:
         return                          # меняли не текст (например, реакции или превью ссылки)
     _remember(m.message_id, text=body)
+    if _merge_edit(m.message_id, body):
+        return
     enqueue({"kind": "edit", "tg": m.message_id, "author": author(m), "body": body, "old": old})
+
+
+def _merge_edit(n: int, body: str) -> bool:
+    """Правка сообщения, которое ещё не ушло в eXpress: меняем текст в самой очереди или в списке
+    недоставленных, отдельная правка не нужна. Сообщение, которое уже набирается (первое в очереди
+    и с id копии), не трогаем — правка встанет за ним."""
+    head = _map.get(str(n), {}).get("head")
+    if not head:
+        return False
+    for where, items in (("в очереди", outbox), ("в списке недоставленных", failed)):
+        for it in items:
+            if it.get("kind") != "send" or it.get("tg") != n:
+                continue
+            if items is outbox and (it is outbox[0] or it.get("ex") or it.get("stage") != "new"):
+                return False
+            note = "\n".join(l for l in it["text"].split("\n")[1:] if l.startswith("[файл"))
+            it["text"] = f"{head}\n{body}{chr(10) + note if note else ''}".strip()
+            if items is outbox:
+                _prep(it)
+                save_outbox()
+            else:
+                save_failed()
+            ev(f"правка {n}: сообщение ещё не в eXpress — текст обновлён {where}")
+            return True
+    return False
+
+
+def _forget_pending(n: int, why: str):
+    """Сообщение удалили в Telegram до доставки — убираем его из очереди и недоставленных."""
+    for items, save in ((outbox, save_outbox), (failed, save_failed)):
+        drop = [it for it in items if it.get("kind") in ("send", "edit") and it.get("tg") == n
+                and not (items is outbox and it is outbox[0])]
+        for it in drop:
+            items.remove(it)
+            if it.get("file"):
+                Path(it["file"]).unlink(missing_ok=True)
+        if drop:
+            save()
+            ev(f"сообщение {n} {why} до доставки — убрано из очереди")
 
 
 @dp.message()
@@ -1234,6 +1278,11 @@ def resend(fid: str | None = None) -> int:
         failed.remove(f)
         item = {k: v for k, v in f.items() if k not in ("fid", "failed_at", "reason")}
         item.update(t=time.time(), tries=0, resent=f.get("resent", 0) + 1)
+        if _age_left(item) <= 0:
+            ev(f"сообщение {item.get('tg')} старше {MAX_AGE / 3600:g} ч — не отправляю заново", logging.WARNING)
+            if item.get("file"):
+                Path(item["file"]).unlink(missing_ok=True)
+            continue
         if item.get("file") and not Path(item["file"]).exists():
             item.pop("file")                       # вложение потеряно — отправим хотя бы текст
         outbox.append(item)
@@ -1266,6 +1315,7 @@ def load_outbox():
 
 def _prep(item: dict):
     item.setdefault("t", time.time())
+    item.setdefault("t0", item["t"])          # когда сообщение пришло из Telegram — для предела MAX_AGE
     item.setdefault("tries", 0)
     if item["kind"] == "send":
         lines = [l for l in item["text"].split("\n") if l.strip()]
@@ -1360,10 +1410,14 @@ async def deliver_send(item):
                 except Exception as e:
                     ev(f"сообщение {n}, попытка {item['tries']}: {e}", logging.WARNING)
             if item.get("ex"):
-                _remember(n, ex=item["ex"])
+                # id копии известен сразу после набора, но доставленной она считается только после
+                # подтверждения сервера: правки и удаления до этого к ней не применяются
+                if _map.get(str(n), {}).get("ex") != item["ex"]:
+                    _remember(n, ex=item["ex"], ok=False)
                 st = await ex.wait_status(item["ex"], 20)
                 if confirmed(st):
                     ex.last_used = time.time()
+                    _remember(n, ok=True)
                     return _done(item, True, f"сообщение {n} от {item.get('who')} (id {item['ex'][:8]})")
             else:
                 st = "не отправлено"
@@ -1380,6 +1434,7 @@ async def deliver_send(item):
         async with ex.lock:
             st = await ex.wait_status(item["ex"], 60)
             if confirmed(st):
+                _remember(n, ok=True)
                 return _done(item, True, f"сообщение {n} от {item.get('who')} (после проверки №{cycle})")
             if st == "absent" and await ex.connected_for() >= 30 and await ex.my_ids():
                 # связь есть, чат загружен, а сообщения нет ни в чате, ни в очереди eXpress
@@ -1389,26 +1444,66 @@ async def deliver_send(item):
                 save_outbox()
 
 
+def _delivered(rec: dict) -> bool:
+    """Копия в eXpress принята сервером. Записи до 2026.12.04-5 без флага ok считаются доставленными."""
+    return bool(rec.get("ex")) and rec.get("ok", True)
+
+
+async def _edit_as_send(item, rec: dict, head: str, note: str):
+    """Правка уходит новым сообщением (с той же гарантией доставки и пределом MAX_AGE)."""
+    n = item["tg"]
+    ev(f"правка {n}: {note}")
+    item.update(kind="send", text=f"{head}\n{item.get('body') or '[текст удалён]'}", who=item["author"])
+    item.pop("ex", None)
+    _prep(item)
+    save_outbox()
+    await deliver_send(item)
+    if item.get("ex"):
+        _remember(n, head=head)
+
+
 async def deliver_edit(item):
     n = item["tg"]
     rec = _map.get(str(n), {})
     body = item.get("body") or "[текст удалён]"
+    if not _delivered(rec) and _merge_edit(n, item.get("body") or ""):
+        return _done(item, True, f"правка {n} учтена в ещё не доставленном сообщении")
+    if rec.get("ex") and not _delivered(rec):
+        # исходник набран в eXpress, но сервер его не принял: вдруг принял позже — проверяем
+        await _ready()
+        async with ex.lock:
+            st = await ex.status(rec["ex"])
+        if confirmed(st):
+            _remember(n, ok=True)
+            rec = _map[str(n)]
+        else:
+            # неотправленную копию убираем, чтобы eXpress не дослал старый текст, и отправляем новый
+            try:
+                await asyncio.wait_for(ex.delete(rec["ex"]), DELETE_TIMEOUT)
+            except Exception:
+                pass
+            _remember(n, ex="", ok=False)
+            return await _edit_as_send(item, rec, rec.get("head") or f"{item['author']}:",
+                                       f"исходное сообщение не дошло до eXpress (статус {st}) — "
+                                       f"отправляю его уже с новым текстом")
     if not rec.get("ex"):
-        # исходного сообщения в eXpress нет — правка уходит новым сообщением (с той же гарантией)
-        head = f"{item['author']} (изменено):"
-        if item.get("old"):
-            head += f"\n» было: {item['old'].replace(chr(10), ' ')[:120]}"
-        item.update(kind="send", text=f"{head}\n{body}", who=item["author"])
-        _prep(item)
-        save_outbox()
-        await deliver_send(item)
-        if item.get("ex"):
-            _remember(n, head=f"{item['author']} (изменено):")
-        return
+        head = rec.get("head") if rec.get("queued") else None
+        if not head:
+            head = f"{item['author']} (изменено):"
+            if item.get("old"):
+                head += f"\n» было: {item['old'].replace(chr(10), ' ')[:120]}"
+        return await _edit_as_send(item, rec, head, "исходного сообщения в eXpress нет — отправляю новый текст")
     text = f"{rec.get('head') or item['author'] + ':'}\n{body}"
     for attempt in range(1, MAX_TRIES + 1):
         await _ready()
-        if await ex.edit(rec["ex"], text):
+        r = await ex.edit(rec["ex"], text)
+        if r == "noedit":
+            head = f"{item['author']} (изменено):"
+            if item.get("old"):
+                head += f"\n» было: {item['old'].replace(chr(10), ' ')[:120]}"
+            return await _edit_as_send(item, rec, head, "eXpress не даёт изменить сообщение — "
+                                                        "отправляю исправленный текст новым сообщением")
+        if r:
             async with ex.lock:
                 st = await ex.wait_status(rec["ex"], 20)
             if confirmed(st):
@@ -1426,6 +1521,7 @@ async def deliver_delete(item):
     а очередь идёт дальше: раньше три попытки с перезагрузкой eXpress держали отправку новых сообщений."""
     n = item["tg"]
     ex_id = _map.get(str(n), {}).get("ex")
+    _forget_pending(n, "удалено в Telegram")
     if not ex_id:
         return _done(item, True, f"удаление {n}: в eXpress сообщения не было")
     try:
@@ -1439,16 +1535,57 @@ async def deliver_delete(item):
     _done(item, False, f"удаление сообщения {n} не выполнено")
 
 
+def _age_left(item) -> float:
+    return item.get("t0", item.get("t", time.time())) + MAX_AGE - time.time()
+
+
+def _drop_stale(skip_head: bool = False) -> int:
+    """Убирает всё, что не доставлено за MAX_AGE (8 ч), из очереди и из списка недоставленных."""
+    n = 0
+    for items, save in ((outbox, save_outbox), (failed, save_failed)):
+        stale = [it for it in items if _age_left(it) <= 0 and not (skip_head and items is outbox
+                                                                    and it is outbox[0])]
+        for it in stale:
+            items.remove(it)
+            if it.get("file"):
+                Path(it["file"]).unlink(missing_ok=True)
+            ev(f"{it['kind']} сообщения {it.get('tg')} не доставлено за {MAX_AGE / 3600:g} ч — "
+               f"убрано из очереди", logging.WARNING)
+        if stale:
+            save()
+            n += len(stale)
+    return n
+
+
+async def stale_watch():
+    while True:
+        await asyncio.sleep(60)
+        try:
+            _drop_stale(skip_head=True)
+        except Exception as e:
+            log.warning(f"очистка очереди: {e}")
+
+
 async def outbox_worker():
     errors = 0
     while True:
+        _drop_stale(skip_head=False)
         if not outbox:
             _wake.clear()
-            await _wake.wait()
+            try:
+                await asyncio.wait_for(_wake.wait(), 300)
+            except asyncio.TimeoutError:
+                pass
             continue
         item = outbox[0]
         try:
-            await {"send": deliver_send, "edit": deliver_edit, "delete": deliver_delete}[item["kind"]](item)
+            handler = {"send": deliver_send, "edit": deliver_edit, "delete": deliver_delete}[item["kind"]]
+            try:
+                await asyncio.wait_for(handler(item), max(1.0, _age_left(item)))
+            except asyncio.TimeoutError:
+                # предел 8 ч: дальше не ждём (например, нет входа в eXpress) — элемент уйдёт из очереди
+                item["t0"] = 0
+                continue
             errors = 0
         except Exception as e:
             errors += 1
@@ -1486,6 +1623,7 @@ async def _main():
     load_outbox()
     load_failed()
     asyncio.create_task(outbox_worker())
+    asyncio.create_task(stale_watch())
     asyncio.create_task(resend_last_bot_once())
     # handle_as_tasks=False: строго по порядку; необработанные апдейты Telegram отдаст повторно
     while True:
