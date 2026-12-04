@@ -17,7 +17,7 @@ from aiogram.client.telegram import TelegramAPIServer
 from aiogram.types import Message
 from playwright.async_api import async_playwright, TimeoutError as PWTimeout
 
-VERSION = "2026.12.01-7"
+VERSION = "2026.12.04-1"
 IDLE_SEC = int(os.getenv("BROWSER_IDLE_SEC", "20"))    # браузер закрывается после простоя
 AWAKE_MAX = int(os.getenv("BROWSER_AWAKE_MAX_SEC", "180"))  # дольше подряд браузер не работает
 COOLDOWN = int(os.getenv("BROWSER_COOLDOWN_SEC", "120"))    # пауза после принудительного закрытия
@@ -38,7 +38,7 @@ TG_API_BASE = os.environ.get("TG_API_BASE", "").rstrip("/")      # необяз�
 EX_CHAT = os.environ.get("EXPRESS_CHAT_NAME", "").strip()        # пусто = мост выключен
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
 DATA = Path(os.environ.get("DATA_DIR", "/data"))
-DEL_CHECK_SEC = int(os.getenv("DELETE_CHECK_SEC", "300"))     # как часто проверять удаления в Telegram
+DEL_CHECK_SEC = int(os.getenv("DELETE_CHECK_SEC", "120"))     # как часто проверять удаления в Telegram
 DEL_WINDOW_H = int(os.getenv("DELETE_WINDOW_HOURS", "48"))    # за какой срок отслеживать удаления
 DELIVERY_TIMEOUT = int(os.getenv("DELIVERY_TIMEOUT_SEC", "900"))  # сколько ждать подтверждения доставки
 MAX_TRIES = int(os.getenv("MAX_SEND_TRIES", "3"))                  # сколько раз можно отправить заново
@@ -918,24 +918,50 @@ async def on_service(m: Message):
 
 
 def _is_missing(e: Exception) -> bool:
+    """Telegram отвечает так только на удалённые сообщения. «can't be forwarded» сюда не входит:
+    так отвечают и на живые сообщения (защищённый контент), и мост удалил бы их копии в eXpress."""
     t = str(e).lower()
-    return "not found" in t or "message_id_invalid" in t or "can't be forwarded" in t
+    return "not found" in t or "message_id_invalid" in t
+
+
+_warned_protected = False
+
+
+async def _fwd(service: int, i: int):
+    try:
+        return await bot.forward_message(service, TG_CHAT_ID, i, disable_notification=True)
+    except TelegramRetryAfter as e:
+        await asyncio.sleep(e.retry_after + 1)
+        return await bot.forward_message(service, TG_CHAT_ID, i, disable_notification=True)
 
 
 async def _probe(service: int, ids: list[int]) -> list[int]:
     """Возвращает id сообщений, которых больше нет в Telegram."""
+    global _warned_protected
     gone, copies = [], []
     try:
-        res = await bot.forward_messages(service, TG_CHAT_ID, ids, disable_notification=True)
-        copies = [r.message_id for r in res]
-        if len(copies) < len(ids):            # кого-то нет — проверяем по одному
+        try:
+            res = await bot.forward_messages(service, TG_CHAT_ID, ids, disable_notification=True)
+            copies = [r.message_id for r in res]
+            single = len(copies) < len(ids)       # кого-то нет — проверяем по одному
+        except TelegramRetryAfter as e:
+            await asyncio.sleep(e.retry_after + 1)
+            single = True
+        except TelegramBadRequest:
+            # если удалены все сообщения пачки, Telegram не пропускает их, а отвечает ошибкой
+            # на весь запрос — раньше из-за этого удаление не замечалось
+            single = True
+        if single:
             for i in ids:
                 try:
-                    r = await bot.forward_message(service, TG_CHAT_ID, i, disable_notification=True)
-                    copies.append(r.message_id)
+                    copies.append((await _fwd(service, i)).message_id)
                 except TelegramBadRequest as e:
                     if _is_missing(e):
                         gone.append(i)
+                    elif "can't be forwarded" in str(e).lower() and not _warned_protected:
+                        _warned_protected = True
+                        ev("Telegram запрещает пересылку сообщений группы (защищённый контент) — "
+                           "удаления по ним не отслеживаются", logging.WARNING)
                 await asyncio.sleep(0.05)
     finally:
         for k in range(0, len(copies), 100):
@@ -947,31 +973,33 @@ async def _probe(service: int, ids: list[int]) -> list[int]:
 
 
 async def deletion_watch():
+    """Проверка удалений не зависит от eXpress: раньше она пропускалась, пока после перезапуска
+    remind браузер ни разу не открывался (флаг входа ложный), и удаления терялись до первой отправки.
+    Само удаление в eXpress ждёт входа в очереди, как и отправка."""
     warned = False
+    await asyncio.sleep(min(60, DEL_CHECK_SEC))
     while True:
-        await asyncio.sleep(DEL_CHECK_SEC)
         service = _service_chat()
         if not service:
             if not warned:
                 ev("удаления не отслеживаются: отправьте боту в личном чате команду /bridge_service",
                    logging.WARNING)
                 warned = True
-            continue
-        if not state["logged_in"]:
-            continue
-        since = time.time() - DEL_WINDOW_H * 3600
-        ids = sorted(int(k) for k, r in _map.items()
-                     if r.get("ts", 0) >= since and not r.get("deleted"))
-        for k in range(0, len(ids), 100):
-            try:
-                gone = await _probe(service, ids[k:k + 100])
-            except Exception as e:
-                ev(f"проверка удалений: {e}", logging.ERROR)
-                break
-            for i in gone:
-                _remember(i, deleted=True)
-                enqueue({"kind": "delete", "tg": i})
-                ev(f"сообщение {i} удалено в Telegram — ставлю удаление в eXpress в очередь")
+        else:
+            since = time.time() - DEL_WINDOW_H * 3600
+            ids = sorted(int(k) for k, r in _map.items()
+                         if r.get("ts", 0) >= since and not r.get("deleted"))
+            for k in range(0, len(ids), 100):
+                try:
+                    gone = await _probe(service, ids[k:k + 100])
+                except Exception as e:
+                    ev(f"проверка удалений: {e}", logging.ERROR)
+                    break
+                for i in gone:
+                    _remember(i, deleted=True)
+                    enqueue({"kind": "delete", "tg": i})
+                    ev(f"сообщение {i} удалено в Telegram — ставлю удаление в eXpress в очередь")
+        await asyncio.sleep(DEL_CHECK_SEC)
 
 
 @dp.edited_message()
