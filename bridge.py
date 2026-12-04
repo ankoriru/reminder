@@ -17,7 +17,7 @@ from aiogram.client.telegram import TelegramAPIServer
 from aiogram.types import Message
 from playwright.async_api import async_playwright, TimeoutError as PWTimeout
 
-VERSION = "2026.12.04-2"
+VERSION = "2026.12.04-3"
 IDLE_SEC = int(os.getenv("BROWSER_IDLE_SEC", "20"))    # браузер закрывается после простоя
 AWAKE_MAX = int(os.getenv("BROWSER_AWAKE_MAX_SEC", "180"))  # дольше подряд браузер не работает
 COOLDOWN = int(os.getenv("BROWSER_COOLDOWN_SEC", "120"))    # пауза после принудительного закрытия
@@ -41,7 +41,8 @@ DATA = Path(os.environ.get("DATA_DIR", "/data"))
 DEL_CHECK_SEC = int(os.getenv("DELETE_CHECK_SEC", "120"))     # как часто проверять удаления в Telegram
 DEL_WINDOW_H = int(os.getenv("DELETE_WINDOW_HOURS", "48"))    # за какой срок отслеживать удаления
 DELIVERY_TIMEOUT = int(os.getenv("DELIVERY_TIMEOUT_SEC", "900"))  # сколько ждать подтверждения доставки
-MAX_TRIES = int(os.getenv("MAX_SEND_TRIES", "3"))                  # сколько раз можно отправить заново
+MAX_TRIES = int(os.getenv("MAX_SEND_TRIES", "3"))
+DELETE_TIMEOUT = int(os.getenv("DELETE_TIMEOUT_SEC", "60"))       # предел одной попытки удаления                  # сколько раз можно отправить заново
 MAX_FILE = int(os.environ.get("MAX_FILE_MB", "20")) * 1024 * 1024
 WEB_URL = "https://corp.express/"
 
@@ -607,25 +608,33 @@ class Express:
 
     async def _delete_action(self, modal) -> bool:
         """После пункта «Удалить» eXpress показывает либо сразу окно подтверждения, либо режим
-        выбора сообщений с кнопкой «Удалить» (её вид менялся). Ищем любой из вариантов до 10 с."""
+        выбора сообщений с кнопкой «Удалить». Поиск — одним проходом JS на странице (раньше локаторы
+        Playwright перебирали весь DOM eXpress по многу раз и забирали CPU у remind)."""
         p = self.page
-        cands = [
-            p.locator("span.message-input__operator--actions").filter(has_text=_DEL_RX),
-            p.locator("[class*=operator], [class*=select], [class*=toolbar], [class*=action]").filter(has_text=_DEL_RX),
-            p.locator("button, [role=button]").filter(has_text=_DEL_RX),
-            p.locator("[aria-label=Удалить], [aria-label=Delete], [title=Удалить], [title=Delete]"),
-        ]
-        for _ in range(20):
-            if await modal.count():
+        js = r"""(click) => {
+            if (document.querySelector('.ReactModal__Content')) return 'modal';
+            if (!click) return null;
+            const rx = /^(удалить|delete)(\s*\(?\d+\)?)?$/i;
+            const lbl = e => ((e.getAttribute('aria-label') || '') + ' ' + (e.getAttribute('title') || '')).trim();
+            const vis = e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+            const all = [...document.querySelectorAll('button, [role=button], span, div, a, svg')]
+                .filter(e => !e.closest('.message-menu__root-item, .chat-message') && vis(e) &&
+                    ((e.childElementCount === 0 || e.matches('button, [role=button]')) &&
+                     rx.test((e.textContent || '').trim()) || rx.test(lbl(e))));
+            const el = all.pop();
+            if (!el) return null;
+            (el.closest('button, [role=button]') || el).click();
+            return el.tagName.toLowerCase() + '.' + String(el.className || '').trim().split(/\s+/)[0];
+        }"""
+        clicked = None
+        for _ in range(16):
+            r = await p.evaluate(js, clicked is None)
+            if r == "modal" or await modal.count():
+                if clicked:
+                    ev(f"удаление: окно подтверждения открыто кнопкой {clicked}")
                 return True
-            for c in cands:
-                for k in range(await c.count() - 1, -1, -1):
-                    el = c.nth(k)
-                    if await el.is_visible():
-                        await el.evaluate("e => e.click()")
-                        await p.wait_for_timeout(800)
-                        if await modal.count():
-                            return True
+            if r:
+                clicked = r
             await p.wait_for_timeout(500)
         return False
 
@@ -695,10 +704,12 @@ class Express:
                         return True
                 raise RuntimeError("сообщение не удалилось")
             except Exception as e:
-                state["last_error"] = f"{time.strftime('%H:%M:%S')} удаление: {e}"
-                ev(f"ошибка удаления {ex_id}: {e}", logging.ERROR)
-                try:
-                    await self.page.reload(wait_until="commit", timeout=120000)
+                state["last_error"] = f"{time.strftime('%H:%M:%S')} удаление: {str(e).splitlines()[0]}"
+                ev(f"ошибка удаления {ex_id}: {str(e).splitlines()[0]}", logging.ERROR)
+                try:                       # выйти из меню и режима выбора; тяжёлую перезагрузку eXpress не делаем
+                    for _ in range(3):
+                        await self.page.keyboard.press("Escape")
+                        await self.page.wait_for_timeout(200)
                 except Exception:
                     pass
                 return False
@@ -1411,17 +1422,20 @@ async def deliver_edit(item):
 
 
 async def deliver_delete(item):
+    """Одна попытка не дольше DELETE_TIMEOUT. Не получилось — в «Не доставлено» (там есть повтор),
+    а очередь идёт дальше: раньше три попытки с перезагрузкой eXpress держали отправку новых сообщений."""
     n = item["tg"]
     ex_id = _map.get(str(n), {}).get("ex")
     if not ex_id:
         return _done(item, True, f"удаление {n}: в eXpress сообщения не было")
-    for attempt in range(1, MAX_TRIES + 1):
-        await _ready()
-        r = await ex.delete(ex_id)
-        if r or r is None:
-            return _done(item, True, f"удаление сообщения {n}" + ("" if r else " (уже удалено)"))
-        await asyncio.sleep(5 * attempt)
-        await _reload()
+    try:
+        await asyncio.wait_for(_ready(), 150)
+        r = await asyncio.wait_for(ex.delete(ex_id), DELETE_TIMEOUT)
+    except asyncio.TimeoutError:
+        r = False
+        ev(f"удаление сообщения {n}: дольше {DELETE_TIMEOUT} с — прерываю", logging.WARNING)
+    if r or r is None:
+        return _done(item, True, f"удаление сообщения {n}" + ("" if r else " (уже удалено)"))
     _done(item, False, f"удаление сообщения {n} не выполнено")
 
 

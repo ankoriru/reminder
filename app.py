@@ -1,4 +1,6 @@
 import os
+import hmac
+import hashlib
 import sqlite3
 from lowmem import lazy
 pd = lazy("pandas")   # pandas (около 50 МиБ) загружается только при импорте и выгрузке Excel
@@ -46,7 +48,50 @@ elif not VSEGPT_API_KEY:
     print("[INIT] VSEGPT_API_KEY not set. AI features disabled.")
 
 app = Flask(__name__)
-app.secret_key = os.urandom(24)
+
+
+def _load_secret_key() -> bytes:
+    """Ключ подписи сессий хранится в /data: раньше он создавался заново при каждом запуске,
+    и после любого перезапуска или выкладки приходилось входить снова."""
+    import secrets
+    from pathlib import Path
+    path = Path(os.getenv("DATA_DIR", "/data")) / "flask_secret_key"
+    try:
+        key = path.read_bytes()
+        if len(key) >= 32:
+            return key
+    except OSError:
+        pass
+    key = secrets.token_bytes(48)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(key)
+        os.chmod(path, 0o600)
+    except OSError as e:
+        print(f"[INIT] не удалось сохранить ключ сессий: {e}")
+    return key
+
+
+app.secret_key = os.getenv("FLASK_SECRET_KEY", "").encode() or _load_secret_key()
+LOGIN_DAYS = int(os.getenv("LOGIN_DAYS", "90"))        # вход запоминается на 3 месяца
+app.config.update(
+    PERMANENT_SESSION_LIFETIME=timedelta(days=LOGIN_DAYS),
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=os.getenv("SESSION_COOKIE_SECURE", "1") == "1",
+)
+
+
+def _password_hash() -> str:
+    """В cookie хранится не пароль, а его HMAC-SHA256 с ключом сессий. Если пароль в настройках
+    сменить, все сохранённые входы перестают действовать."""
+    return hmac.new(app.secret_key, (ADMIN_PASSWORD or "").encode(), hashlib.sha256).hexdigest()
+
+
+@app.before_request
+def _check_saved_login():
+    if session.get("logged_in") and not hmac.compare_digest(session.get("pwh", ""), _password_hash()):
+        session.clear()
 
 # Фильтр Jinja2 для отображения только ДД.ММ
 def extract_dm(val):
@@ -945,8 +990,11 @@ def delete_custom(id):
 def login():
     if request.method == 'POST':
         password = request.form.get('password', '')
-        if password == ADMIN_PASSWORD:
+        if ADMIN_PASSWORD and hmac.compare_digest(password.encode(), ADMIN_PASSWORD.encode()):
+            session.clear()
+            session.permanent = True            # cookie живёт LOGIN_DAYS дней, а не до закрытия браузера
             session['logged_in'] = True
+            session['pwh'] = _password_hash()
             return redirect(url_for('index'))
         else:
             return '''<html><body style="text-align:center;padding-top:100px;">
@@ -965,7 +1013,7 @@ def login():
 
 @app.route('/logout')
 def logout():
-    session.pop('logged_in', None)
+    session.clear()
     return redirect(url_for('login'))
 
 @app.route('/download_template/<t_type>')
