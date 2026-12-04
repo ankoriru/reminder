@@ -17,7 +17,7 @@ from aiogram.client.telegram import TelegramAPIServer
 from aiogram.types import Message
 from playwright.async_api import async_playwright, TimeoutError as PWTimeout
 
-VERSION = "2026.12.04-1"
+VERSION = "2026.12.04-2"
 IDLE_SEC = int(os.getenv("BROWSER_IDLE_SEC", "20"))    # браузер закрывается после простоя
 AWAKE_MAX = int(os.getenv("BROWSER_AWAKE_MAX_SEC", "180"))  # дольше подряд браузер не работает
 COOLDOWN = int(os.getenv("BROWSER_COOLDOWN_SEC", "120"))    # пауза после принудительного закрытия
@@ -50,6 +50,7 @@ S_DOC = "input[type=file][id^=document-input]"
 S_IMG = "input[type=file][id^=image-input]"
 S_ENTRY = ".chat-list-entry"
 S_ENTRY_NAME = ".chat-list-entry__name"
+_DEL_RX = re.compile(r"^\s*(Delete|Удалить)(\s*\(?\d+\)?)?\s*$")
 
 state = {"browser": "запуск", "logged_in": False, "sent": 0, "failed": 0, "delivered": 0,
          "last_ok": None, "last_error": None, "telegram": "запуск", "started": time.time()}
@@ -604,6 +605,49 @@ class Express:
         await msg.first.scroll_into_view_if_needed()
         return msg.first
 
+    async def _delete_action(self, modal) -> bool:
+        """После пункта «Удалить» eXpress показывает либо сразу окно подтверждения, либо режим
+        выбора сообщений с кнопкой «Удалить» (её вид менялся). Ищем любой из вариантов до 10 с."""
+        p = self.page
+        cands = [
+            p.locator("span.message-input__operator--actions").filter(has_text=_DEL_RX),
+            p.locator("[class*=operator], [class*=select], [class*=toolbar], [class*=action]").filter(has_text=_DEL_RX),
+            p.locator("button, [role=button]").filter(has_text=_DEL_RX),
+            p.locator("[aria-label=Удалить], [aria-label=Delete], [title=Удалить], [title=Delete]"),
+        ]
+        for _ in range(20):
+            if await modal.count():
+                return True
+            for c in cands:
+                for k in range(await c.count() - 1, -1, -1):
+                    el = c.nth(k)
+                    if await el.is_visible():
+                        await el.evaluate("e => e.click()")
+                        await p.wait_for_timeout(800)
+                        if await modal.count():
+                            return True
+            await p.wait_for_timeout(500)
+        return False
+
+    async def _delete_diag(self, why: str):
+        """Пишет в журнал, какие элементы с «Удалить» видны на странице, — чтобы поправить мост."""
+        try:
+            info = await self.page.evaluate(r"""() => [...document.querySelectorAll('body *')]
+                .filter(e => e.offsetParent !== null && /удал|delete/i.test(
+                    (e.getAttribute('aria-label') || '') + ' ' + (e.getAttribute('title') || '') + ' ' +
+                    (e.childElementCount === 0 ? e.textContent : '')))
+                .slice(0, 12).map(e => e.tagName.toLowerCase() + '.' +
+                    String(e.className || '').trim().split(/\s+/).slice(0, 3).join('.') + ' «' +
+                    (e.textContent || e.getAttribute('aria-label') || e.title || '').trim().slice(0, 30) + '»')""")
+        except Exception as e:
+            info = [f"не удалось осмотреть страницу: {e}"]
+        ev(f"удаление: {why}. Видно на странице: " + ("; ".join(info) or "ничего с «Удалить»"),
+           logging.WARNING)
+        try:
+            await self.page.screenshot(path=str(DATA / "bridge_delete_fail.png"))
+        except Exception:
+            pass
+
     async def delete(self, ex_id: str) -> bool | None:
         """Удаляет своё сообщение в eXpress у всех по его id. None — сообщение не найдено."""
         if not state["logged_in"]:
@@ -629,15 +673,21 @@ class Express:
                     return False
                 await item.first.evaluate("e => e.click()")
                 await p.wait_for_timeout(800)
-                act = p.locator("span.message-input__operator--actions").filter(
-                    has_text=re.compile(r"^\s*(Delete|Удалить)\s*$"))
-                await act.first.click(timeout=10000)
                 modal = p.locator(".ReactModal__Content")
-                await modal.first.wait_for(timeout=10000)
+                if not await self._delete_action(modal):
+                    await self._delete_diag("после пункта меню «Удалить» не появилось окно подтверждения")
+                    raise RuntimeError("нет кнопки подтверждения удаления")
                 cb = modal.first.locator("input[type=checkbox]")
                 if await cb.count() and not await cb.first.is_checked():
                     await cb.first.evaluate("e => e.click()")     # «Удалить у всех»
-                await modal.first.locator(".button--contained--negative").first.click(timeout=10000)
+                    await p.wait_for_timeout(300)
+                ok_btn = modal.first.locator(".button--contained--negative")
+                if not await ok_btn.count():
+                    ok_btn = modal.first.locator("button, [role=button]").filter(has_text=_DEL_RX)
+                if not await ok_btn.count():
+                    await self._delete_diag("в окне подтверждения нет кнопки «Удалить»")
+                    raise RuntimeError("нет кнопки «Удалить» в окне подтверждения")
+                await ok_btn.last.evaluate("e => e.click()")
                 for _ in range(16):
                     await p.wait_for_timeout(500)
                     if await self.status(ex_id) in ("deleted", "absent"):
