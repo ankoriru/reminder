@@ -33,7 +33,7 @@ VSEGPT_API_KEY = os.getenv('VSEGPT_API_KEY')
 VSEGPT_MODEL = os.getenv('VSEGPT_MODEL', 'gpt-4o-mini')  # gpt-4o-mini, gpt-4o, claude-3-5-sonnet и др.
 VSEGPT_BASE_URL = "https://api.vsegpt.ru/v1"
 
-DB_PATH = '/data/bot_database.db'
+DB_PATH = os.path.join(os.getenv('DATA_DIR', '/data'), 'bot_database.db')
 MSK = pytz.timezone('Europe/Moscow')
 
 # Инициализация VseGPT клиента (OpenAI-совместимый API)
